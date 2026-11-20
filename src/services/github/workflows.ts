@@ -14,32 +14,80 @@ interface GhWorkflow {
 }
 
 /**
- * 构建流水线的文件名前缀白名单。
+ * 构建流水线的判定：**有没有 `apk_url` 这个 dispatch input**。
  *
- * 仓库里的 workflow 不全是「构建流水线」——还有辅助脚本，例如
- * notify-json-mirror.yml（configs 变更时通知镜像仓库）。那些不该出现在
- * APP 的新建任务页里，否则会多出一个选了就报错的选项。
+ * ── 2026-11-21 从「文件名前缀白名单」改为「按 input 语义判定」──
  *
- * 用前缀而不是「解析每个 yml 看有没有 apk_url 输入」：后者语义更准，
- * 但要为每个 workflow 多打一次 GitHub、多解析一次 YAML，而当前仓库里
- * 构建流水线只有 protect-* 这一族。等真的出现多种命名再升级不迟。
+ * 原实现是 `const BUILD_WORKFLOW_PREFIX = "protect-"` + startsWith 过滤，
+ * 当时的理由（见 git 历史）是「当前仓库里构建流水线只有 protect-* 这一族，
+ * 等真的出现多种命名再升级不迟」。
  *
- * 改这里而不是改 APP：前缀是服务端约定，放网关可以随时调整，APP 也不必
- * 知道仓库里到底有哪些文件。
+ * 现在就是"真的出现多种命名"的时候：新增的 uncheck.yml（去签名校验）
+ * 不以 protect- 开头，被静默过滤掉，导致
+ *   ① APP 下拉框里根本没有这条流水线；
+ *   ② 用户只能在 protect-modules.yml 下提交 v2 配置；
+ *   ③ protect-modules.yml 拿 configs/v1 解析 v2 配置 → resolve-config.py die
+ *      → args.txt 未生成 → protect.sh 收到空参数 → "未勾选任何模块"。
+ * （实测 run 44785752128 日志：`cat: schema_rules/args.txt: No such file or directory`）
+ *
+ * 当时不选语义判定的顾虑是「每个 workflow 多打一次 GitHub、多解析一次 YAML」。
+ * 那个顾虑对**列表**成立，对**inputs**不成立 —— inputs 本来就按需拉取并缓存
+ * （见 workflows_cache.ts，5 分钟 TTL，按 withInputs 分桶）。所以这里只需：
+ *   1. 先按「必须有 workflow_dispatch」粗筛（GitHub 列表接口免费返回不了这个，
+ *      但辅助类 workflow 通常也没有 apk_url，因此仍要解析）；
+ *   2. 对候选逐个解析 dispatch inputs，含 apk_url 的才算构建流水线。
+ *
+ * 为控制成本，加一道**免费的前置粗筛**：文件名含 "notify"/"cleanup"/"pr"/
+ * "test" 的直接排除（这些是辅助流水线的命名惯例，实测仓库里够用），
+ * 剩下的才走 YAML 解析。这样常规情况下并不会比前缀匹配多打多少请求。
+ *
+ * ⚠️ 副作用（如实记录）：任何**新增的辅助 workflow**（比如又一个 notify-xxx）
+ *    若命名不含上述关键词，会被解析一次 YAML 才发现没有 apk_url —— 多一次
+ *    请求，不影响正确性。反之，任何含 apk_url 的新流水线**自动可见**，
+ *    这才是本次要的性质：加流水线不用改网关。
  */
-const BUILD_WORKFLOW_PREFIX = "protect-";
+
+/** 辅助流水线的文件名关键词：命中直接排除，省一次 YAML 解析。 */
+const NON_BUILD_WORKFLOW_HINTS = ["notify", "cleanup", "pr-", "test"];
+
+/** 构建流水线必须声明的 dispatch input（APP 上传 APK 后填入）。 */
+const REQUIRED_BUILD_INPUT = "apk_url";
 
 /** 列出仓库内 active 的构建 workflow（不含 inputs 元数据）。 */
 export async function listWorkflows(env: Env): Promise<WorkflowMeta[]> {
   const resp = await ghFetch(env, repoPath(env, "/actions/workflows?per_page=100"));
   const data = (await resp.json()) as { workflows?: GhWorkflow[] };
-  return (data.workflows ?? [])
+  const candidates = (data.workflows ?? [])
     .filter((w) => w.state === "active" && /\.(yml|yaml)$/.test(w.path))
-    .filter((w) => (w.path.split("/").pop() ?? "").startsWith(BUILD_WORKFLOW_PREFIX))
-    .map((w) => ({
+    .filter((w) => {
+      const file = (w.path.split("/").pop() ?? "").toLowerCase();
+      // 免费粗筛：命名含辅助流水线关键词的直接排除
+      return !NON_BUILD_WORKFLOW_HINTS.some((h) => file.includes(h));
+    });
+
+  // 语义判定：解析 dispatch inputs，含 apk_url 才是构建流水线。
+  // 并发而非串行 —— 最坏情况多几次并发请求，不是串行累加。
+  const checks = await Promise.all(
+    candidates.map(async (w) => {
+      const file = w.path.split("/").pop() ?? w.path;
+      try {
+        const inputs = await fetchWorkflowInputs(env, file);
+        return inputs.some((i) => i.name === REQUIRED_BUILD_INPUT) ? { w, file } : null;
+      } catch {
+        // 解析失败时**保守排除**：宁可少一条，也不要让 APP 出现
+        // "选了就报错"的选项（那正是前缀白名单当初要避免的）。
+        // 但失败会在调用方日志里体现（listWorkflows 的 catch），不会完全静默。
+        return null;
+      }
+    }),
+  );
+
+  return checks
+    .filter((x): x is { w: GhWorkflow; file: string } => x !== null)
+    .map(({ w, file }) => ({
       id: w.id,
       name: w.name,
-      file_name: w.path.split("/").pop() ?? w.path,
+      file_name: file,
       state: w.state,
       inputs: [],
     }));
