@@ -15,7 +15,8 @@
 
 import type { BuildJob, BuildRequest, BuildResponse, Env } from "../shared/types";
 import { newJobId } from "../domain/job";
-import { describeGitHubError, dispatchWorkflow, fetchWorkflowInputs, GitHubError, listRecentRuns } from "../services/github";
+import { describeGitHubError, dispatchWorkflow, fetchWorkflowInputs, GitHubError, listRecentRuns, listWorkflows } from "../services/github";
+import { readWorkflowsCache, writeWorkflowsCache } from "../services/workflows_cache";
 import { putJob, putNewJob } from "../services/kv";
 import { bindClientRequestId, getJob, getJobIdByClientRequestId, normalizeClientRequestId } from "../services/kv";
 import { describeModules } from "../services/modules";
@@ -139,6 +140,28 @@ export async function handleBuild(
   }
   // 让面板立刻看到新任务，而不是等列表缓存（15s）过期。
   invalidateJobsCache();
+
+  // ── workflow_file 必须真的是「构建流水线」 ────────────────────────
+  //
+  // 之前只做正则 `^[\w.-]+\.(yml|yaml)$`：任何 apks/ 上传者（持有 RELAY_TOKEN）
+  // 都能填一个仓库里任意 workflow 文件名调 dispatch。配合 presign 不看归属，
+  // 等于「有效令牌可以触发仓库里任意 workflow」。
+  //
+  // 这里用 /api/workflows 已经填好的 isolate 缓存做**免费的**收窄：file_name
+  // 必须在 listWorkflows() 的结果里（= 声明了 apk_url input 的 active 流水线）。
+  //
+  // 为什么只在缓存有货时判：本路由不做新的 GitHub 调用（N+1 会打给每一次
+  // build），缓存空 = 还没人看过流水线列表 = 未判定 → 放行。这是有意接受的
+  // 取舍：拿上缓存的就挡，拿不上的不误伤构建。彻底的白名单要做只能把
+  // listWorkflows(env) 放进这里，那是一次额外的 GitHub 调用，不在本轮。
+  const known = readWorkflowsCache(false);
+  if (known && !known.some((w) => w.file_name === body.workflow_file)) {
+    return error(
+      400,
+      "bad_request",
+      `workflow_file ${body.workflow_file} 不是可用的构建流水线（未声明 apk_url input）`,
+    );
+  }
 
   // 向 workflow 自己问「你声明了哪些 input」——见 buildDispatchInputs 的说明。
   // 读取失败不阻塞构建：退回「只传历史三字段」，与本次重构之前一致。
@@ -392,6 +415,13 @@ function buildDispatchInputs(
   if (body.dpt_extra_args) inputs.dpt_extra_args = body.dpt_extra_args;
   // sign 只在显式请求时下发（workflow 的 input 默认 false = 产物未签名）。
   // APP 不传此字段 → 行为与之前完全一致。
+  //
+  // ⚠️ 隐含契约：这里只有 sign 是「true 才下发」，其余 boolean input 走下面
+  // 的通用循环，一律转成字符串 "true"/"false" 下发。两条路径结果一致——
+  // 因为 GitHub 的 workflow_dispatch boolean input 接受字符串（"false" 被
+  // 正常解释成 false），workflow 侧 `if: inputs.sign` / `== true` 都认。
+  // 上游 test-workflow-yml.sh 只断言了 default，没断言「收到字符串 "false"
+  // 时的行为」——这条依赖不写在任何一方文档里，改动时别把它当可选项删掉。
   if (body.sign === true) inputs.sign = "true";
 
   // ── 其余字段：只转发 workflow 声明过的 ────────────────────────────

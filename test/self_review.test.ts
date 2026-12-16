@@ -156,9 +156,43 @@ describe("newJobId — 时间前缀让 KV 字典序等于时间序", () => {
   });
 });
 
-describe("listWorkflows — 只返回构建流水线", () => {
-  function stubWorkflows(list: unknown[]): void {
-    vi.stubGlobal("fetch", async () => Response.json({ workflows: list }));
+describe("listWorkflows — 只返回构建流水线（按 inputs 语义判定）", () => {
+  const WITH_APK = `
+name: x
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'apk'
+        required: true
+`;
+
+  const WITHOUT_APK = `
+name: y
+on:
+  workflow_dispatch:
+    inputs:
+      something:
+        description: 'nope'
+        required: false
+`;
+
+  /**
+   * 判定是「语义」的：要解析每个候选 workflow 的 yml inputs，
+   * 所以 stub 必须同时答 `/actions/workflows`（列表）和
+   * `/contents/.github/workflows/<file>`（yml 原文）。
+   */
+  function stubWorkflows(list: unknown[], ymls: Record<string, string>): void {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = input.toString();
+      if (url.includes("/contents/.github/workflows/")) {
+        const file = decodeURIComponent(url.split("/contents/.github/workflows/")[1].split("?")[0]);
+        const yml = ymls[file];
+        if (yml === undefined) return new Response("not found", { status: 404 });
+        return new Response(yml, { status: 200 });
+      }
+      return Response.json({ workflows: list });
+    });
   }
 
   const wf = (path: string, state = "active") => ({
@@ -168,41 +202,67 @@ describe("listWorkflows — 只返回构建流水线", () => {
     state,
   });
 
-  it("keeps protect-* workflows", async () => {
-    stubWorkflows([
-      wf(".github/workflows/protect-modules.yml"),
-      wf(".github/workflows/protect-dex.yml"),
-    ]);
+  it("keeps workflows that declare an apk_url dispatch input", async () => {
+    stubWorkflows(
+      [
+        wf(".github/workflows/protect-modules.yml"),
+        wf(".github/workflows/uncheck.yml"),
+      ],
+      { "protect-modules.yml": WITH_APK, "uncheck.yml": WITH_APK },
+    );
     const result = await listWorkflows(env());
     expect(result.map((w) => w.file_name)).toEqual([
       "protect-modules.yml",
-      "protect-dex.yml",
+      "uncheck.yml",
     ]);
   });
 
-  it("excludes helper workflows such as notify-json-mirror.yml", async () => {
-    // 真实问题：notify-json-mirror.yml 是为 schema 镜像加的辅助 workflow，
-    // 它没有 apk_url 输入、不是加固流水线。不过滤的话 APP 新建任务页
-    // 会多出一个选了就报错的选项。
-    stubWorkflows([
-      wf(".github/workflows/protect-modules.yml"),
-      wf(".github/workflows/notify-json-mirror.yml"),
-    ]);
+  it("excludes a workflow_dispatch without an apk_url input", async () => {
+    stubWorkflows(
+      [wf(".github/workflows/protect-modules.yml"), wf(".github/workflows/other.yml")],
+      { "protect-modules.yml": WITH_APK, "other.yml": WITHOUT_APK },
+    );
     const result = await listWorkflows(env());
     expect(result.map((w) => w.file_name)).toEqual(["protect-modules.yml"]);
   });
 
+  it("excludes helper workflows by keyword hint without fetching yml", async () => {
+    // notify-json-mirror.yml 是真实的辅助 workflow：`workflow_dispatch:` 下
+    // 根本没有 inputs: 子块。两层都能挡住它——关键词粗筛 + 解析后无 apk_url。
+    let fetched = 0;
+    // protect-modules 需要解析，notify 被关键词直接挡掉（只 fetch 一次 yml）
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = input.toString();
+      if (url.includes("/contents/")) {
+        fetched++;
+        return new Response(WITH_APK, { status: 200 });
+      }
+      return Response.json({
+        workflows: [
+          wf(".github/workflows/protect-modules.yml"),
+          wf(".github/workflows/notify-json-mirror.yml"),
+        ],
+      });
+    });
+    const result = await listWorkflows(env());
+    expect(result.map((w) => w.file_name)).toEqual(["protect-modules.yml"]);
+    expect(fetched).toBe(1);
+  });
+
   it("still excludes inactive workflows", async () => {
-    stubWorkflows([
-      wf(".github/workflows/protect-modules.yml", "disabled_manually"),
-      wf(".github/workflows/protect-other.yml"),
-    ]);
+    stubWorkflows(
+      [
+        wf(".github/workflows/protect-modules.yml", "disabled_manually"),
+        wf(".github/workflows/protect-other.yml"),
+      ],
+      { "protect-modules.yml": WITH_APK, "protect-other.yml": WITH_APK },
+    );
     const result = await listWorkflows(env());
     expect(result.map((w) => w.file_name)).toEqual(["protect-other.yml"]);
   });
 
-  it("returns empty when nothing matches the prefix", async () => {
-    stubWorkflows([wf(".github/workflows/build.yml")]);
+  it("returns empty when nothing declares apk_url", async () => {
+    stubWorkflows([wf(".github/workflows/build.yml")], { "build.yml": WITHOUT_APK });
     const result = await listWorkflows(env());
     expect(result).toEqual([]);
   });

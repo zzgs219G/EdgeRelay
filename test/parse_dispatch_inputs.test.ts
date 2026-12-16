@@ -152,6 +152,44 @@ jobs:
     expect(parseDispatchInputs(noInputs)).toEqual([]);
   });
 
+  it("returns empty for a workflow_dispatch with no inputs: block (notify-json-mirror.yml)", () => {
+    // 上游真实的 notify-json-mirror.yml 就是这种形态：
+    //   on:
+    //     push:
+    //       paths: [...]
+    //     workflow_dispatch:      ← 没有 inputs: 子块
+    // 这是**合法**的。网关正是靠「解析出空数组 → 不含 apk_url」把它排除在
+    // 构建流水线之外 —— 不是靠 NON_BUILD_WORKFLOW_HINTS 里的 "notify"。
+    // 关键词只省一次请求，删掉它判定依然正确；这条用例钉住这个性质。
+    const notify = `
+name: Notify JSON mirror
+on:
+  push:
+    branches: [main]
+    paths:
+      - "configs/**"
+  workflow_dispatch:
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+`;
+    expect(parseDispatchInputs(notify)).toEqual([]);
+  });
+
+  it("returns empty when workflow_dispatch has an empty inputs: block", () => {
+    const emptyInputs = `
+on:
+  workflow_dispatch:
+    inputs:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+`;
+    expect(parseDispatchInputs(emptyInputs)).toEqual([]);
+  });
+
   it("does not treat block scalars as defaults", () => {
     const blockScalar = `
 on:
