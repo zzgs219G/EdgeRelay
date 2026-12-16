@@ -13,7 +13,7 @@
 
 import type { Env } from "../shared/types";
 import { getJob } from "../services/kv";
-import { listArtifacts, LOG_ARTIFACT_NAME } from "../services/github";
+import { listArtifacts, LOG_ARTIFACT_NAME, pickLogArtifact } from "../services/github";
 import { canAccessJob, type Principal } from "../services/principal";
 import { error } from "../shared/http";
 
@@ -41,14 +41,17 @@ export async function handleLogDownload(
   // （upload-artifact 是最后一步），存在「任务已 completed 但 artifact
   // 列表还空」的时间窗。现查能覆盖这种情况。
   const artifacts = await listArtifacts(env, job.run_id);
-  const logArtifact = artifacts.find((a) => a.name === LOG_ARTIFACT_NAME && !a.expired);
+  // 先精确匹配 `构建日志-build.log`（protect-modules.yml），找不到再退到
+  // `*-output` 混装包（uncheck.yml：apk 与 build.log 打在同一个 artifact 里）。
+  // 只精确匹配的话 uncheck 任务的日志永远是 404。
+  const logArtifact = pickLogArtifact(artifacts);
 
   if (!logArtifact) {
     const others = artifacts.map((a) => a.name).join(", ") || "无";
     return error(
       404,
       "not_found",
-      `找不到日志 artifact「${LOG_ARTIFACT_NAME}」。现有 artifact：${others}`,
+      `找不到日志 artifact「${LOG_ARTIFACT_NAME}」或 *-output 混装包。现有 artifact：${others}`,
     );
   }
   if (logArtifact.size_in_bytes > MAX_LOG_BYTES) {

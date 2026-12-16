@@ -23,8 +23,12 @@ export {
   fetchArtifactUrl,
   fetchDownloadUrlFromAnnotations,
   fetchLogArtifactUrl,
+  isOutputArtifact,
   listArtifacts,
   LOG_ARTIFACT_NAME,
+  OUTPUT_ARTIFACT_SUFFIX,
+  pickLogArtifact,
+  pickProductArtifact,
   type AnnotationResult,
   type ArtifactInfo,
 } from "./artifacts";

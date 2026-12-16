@@ -149,8 +149,8 @@ cookie 由 `POST /login` 种下，HMAC-SHA256 签名，**签名密钥从
 | `GET /api/status/:jobId/steps` | job/step 级明细（按需拉，详情页用） |
 | `POST /api/r2/presign` | R2 预签名上传 URL（密钥不出网关） |
 | `GET /api/jobs` | 面板任务列表（15s 服务端缓存） |
-| `GET /api/log/:jobId` | 构建日志下载（网关带令牌取回后转发） |
-| `GET /api/artifact/:jobId` | 产物下载代理（GitHub artifact 兜底路径，`download_url` 是 R2 直链时不必走） |
+| `GET /api/log/:jobId` | 构建日志下载（网关带令牌取回后转发；先找 `构建日志-build.log`，没有再退 `*-output` 混装包） |
+| `GET /api/artifact/:jobId` | 产物下载代理（GitHub artifact 兜底路径，`download_url` 是 R2 直链时不必走；`*-output` 混装包会带 `x-artifact-mixed: 1` 头） |
 | `GET /api/config` | 运行时配置（含敏感字段明文 + 掩码） |
 | `PATCH /api/config` | 部分更新配置，立即生效 |
 
@@ -541,6 +541,18 @@ GitHub / R2。泄漏后轮换它即可止损。
   （base36 时间前缀 + 随机），推不出仓库信息。
 - **R2 上传走预签名**：APP 向网关要一个 10 分钟有效、只能往 `apks/` 下
   某个 key PUT 的 URL。URL 泄漏也只能覆盖那一个文件，读不到已有内容。
+  预签名**不做归属校验**（签的是 key 不绑定令牌）。
+- **⚠️ 任意有效令牌可触发仓库里任意 workflow（明确接受的取舍）**：
+  - `/api/build` 的 `workflow_file` 原先只做正则校验，现在再加一道
+    **免费的**收窄——必须命中 `/api/workflows` 缓存里的构建流水线名单
+    （= 声明了 `apk_url` input 的 active workflow）。缓存空时不判。
+  - 换言之：**白名单只覆盖「已经被 /api/workflows 看过的」那部分**，
+    且上游没有 workflow 级别的独立白名单（`uncheck.yml` 注释里也写着这
+    一条）。预签名的「无归属校验」与这里的「无完整白名单」是同一处取舍的
+    两个入口：拿到 `RELAY_TOKEN` 就等于能向仓库里任一 workflow 发 dispatch。
+  - 接受的理由：令牌只在网关与 APP 手里（APP 侧已是唯一凭证），旋转它即可
+    止损；真要收紧要把 `listWorkflows(env)` 放进 `/api/build` 现查，代价是
+    每次构建多一次 GitHub 调用，本轮未做。
 - **限流**：per-token 令牌桶，默认 120 次/分钟。状态在 isolate 内，
   冷启动重置——定位是防突发滥用，不是严格 SLO。
 - **CORS 全开**：APP 是原生客户端，不用 cookie 跨域，无需收紧。

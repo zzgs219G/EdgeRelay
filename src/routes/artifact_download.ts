@@ -25,7 +25,7 @@
 
 import type { Env } from "../shared/types";
 import { getJob } from "../services/kv";
-import { listArtifacts, LOG_ARTIFACT_NAME } from "../services/github";
+import { listArtifacts, pickProductArtifact, isOutputArtifact } from "../services/github";
 import { canAccessJob, type Principal } from "../services/principal";
 import { error } from "../shared/http";
 
@@ -55,7 +55,9 @@ export async function handleArtifactDownload(
   // 现查而不是用 job.download_url：download_url 可能是 R2 直链（这里用不上），
   // 也可能早就过期。现查 artifacts 列表拿到的是当前有效的下载地址。
   const artifacts = await listArtifacts(env, job.run_id);
-  const target = artifacts.find((a) => a.name !== LOG_ARTIFACT_NAME && !a.expired);
+  // 排除精确日志名后的第一个。uncheck 的 `uncheck-output` 是混装包
+  // （apk + build.log），当产物兜底时会在响应头里说明。
+  const target = pickProductArtifact(artifacts);
 
   if (!target) {
     const others = artifacts.map((a) => a.name).join(", ") || "无";
@@ -97,6 +99,10 @@ export async function handleArtifactDownload(
     `attachment; filename="artifact-${job.job_id.slice(0, 8)}.zip"`,
   );
   headers.set("cache-control", "no-store");
+  if (isOutputArtifact(target.name)) {
+    // 明示这是混装包，不是纯 apk：面板/调用方不该把它当加固产物直接安装。
+    headers.set("x-artifact-mixed", "1");
+  }
   headers.set("access-control-allow-origin", "*");
 
   return new Response(upstream.body, { status: 200, headers });

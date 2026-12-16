@@ -47,7 +47,17 @@ interface GhWorkflow {
  *    这才是本次要的性质：加流水线不用改网关。
  */
 
-/** 辅助流水线的文件名关键词：命中直接排除，省一次 YAML 解析。 */
+/**
+ * 辅助流水线的文件名关键词：命中直接排除，**省一次 YAML 解析**（仅此而已）。
+ *
+ * ⚠️ 它只是省请求的粗筛，**不是判定**：
+ *   · 命中的不一定真该排除（将来若真有 notify-and-build.yml 会被误杀）；
+ *   · 没命中的也不一定留下（最终由「inputs 含 apk_url」定）。
+ *
+ * 真正的排除机制是语义：`workflow_dispatch:` 下没有 `inputs:` 子块是
+ * **合法**的（上游 notify-json-mirror.yml 就是），parseDispatchInputs 返回
+ * `[]` → 不含 apk_url → 排除。关键词只是让这条路径不被走到。
+ */
 const NON_BUILD_WORKFLOW_HINTS = ["notify", "cleanup", "pr-", "test"];
 
 /** 构建流水线必须声明的 dispatch input（APP 上传 APK 后填入）。 */
